@@ -79,7 +79,7 @@ object LiveStatusNotification {
      */
     private const val CHANNEL_ID = "maze-connect-live-v2"
     private const val LEGACY_CHANNEL_ID = "maze-connect-live"
-    private const val NOTIFICATION_ID = 5
+    private const val NOTIFICATION_ID = 6
 
     /** Below this the promotion machinery does not exist, and an unpromoted
      *  ongoing notification is not worth posting. */

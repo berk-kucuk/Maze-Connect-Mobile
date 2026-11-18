@@ -9,6 +9,11 @@
          requested here. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Android 17 blocks all LAN traffic — the discovery beacon and the TLS
+         link both — for an app targeting API 37 until the user grants this.
+         Runtime permission; MainActivity asks for it. Implicitly granted
+         below API 37. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- Discovery is multicast, and Android filters multicast out before it
          reaches an app unless the app holds a lock. Without this permission
          the computer's announcements are simply never seen. -->

@@ -274,7 +274,7 @@ class MediaNotification(
 
     companion object {
         private const val CHANNEL_ID = "maze-connect-media"
-        private const val NOTIFICATION_ID = 5
+        private const val NOTIFICATION_ID = 7
         private const val TOKEN = "notification"
 
         internal const val ACTION_PLAY_PAUSE = "com.mazeconnect.app.media.PLAY_PAUSE"

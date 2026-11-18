@@ -3,6 +3,7 @@ package com.mazeconnect.core
 import android.content.Context
 import android.util.Log
 import com.mazeconnect.core.approval.ApprovalChallenge
+import com.mazeconnect.core.approval.ApprovalGate
 import com.mazeconnect.core.approval.ApprovalPurpose
 import com.mazeconnect.core.approval.ApprovalSigning
 import com.mazeconnect.core.crypto.Fingerprint
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -357,13 +359,17 @@ sealed interface DeviceEvent {
  */
 /** Sets one entry of a per-device state map. The common shape behind every
  *  status/commands/guard/AI update below. */
+//
+// Through update{}, not `value = value + …`: these are written from the link
+// read loops (one IO thread per computer) as well as the main thread, and a
+// plain read-then-write let two of them interleave and drop one update.
 private fun <T> MutableStateFlow<Map<String, T>>.put(deviceId: String, entry: T) {
-    value = value + (deviceId to entry)
+    update { it + (deviceId to entry) }
 }
 
 /** Drops one entry, if present. */
 private fun <T> MutableStateFlow<Map<String, T>>.remove(deviceId: String) {
-    if (deviceId in value) value = value - deviceId
+    update { if (deviceId in it) it - deviceId else it }
 }
 
 class DeviceManager(
@@ -1923,17 +1929,17 @@ class DeviceManager(
         _transfers.value.filterNot { it.transferId == transferId && it.done }
 
     private fun updateTransfer(transferId: Long, edit: (IncomingTransfer) -> IncomingTransfer) {
-        _transfers.value = _transfers.value.map {
-            if (it.transferId == transferId) edit(it) else it
+        _transfers.update { list ->
+            list.map { if (it.transferId == transferId) edit(it) else it }
         }
     }
 
     /** Forget finished rows. The files stay where they were written. */
     fun clearFinishedTransfers() {
         val cleared = _transfers.value.filter { it.done && !it.outgoing }.map { it.transferId }.toSet()
-        _transfers.value = _transfers.value.filterNot { it.done }
+        _transfers.update { list -> list.filterNot { it.done } }
         // Their shared-folder rows go back to offering Download.
-        _downloads.value = _downloads.value.filterValues { it.transferId !in cleared }
+        _downloads.update { map -> map.filterValues { it.transferId !in cleared } }
     }
 
     val inboxPath: String get() = receiver.root.absolutePath
@@ -2163,11 +2169,13 @@ class DeviceManager(
         expectedFetches.entries.removeIf { it.value.first == deviceId }
         // A fetch still waiting for its offer will never get one now. One
         // already receiving is failed with its transfer, below or by it.
-        _downloads.value = _downloads.value.mapValues { (key, d) ->
-            if (key.startsWith("$deviceId|") && d.transferId == null && d.error == null) {
-                d.copy(error = "the computer disconnected")
-            } else {
-                d
+        _downloads.update { map ->
+            map.mapValues { (key, d) ->
+                if (key.startsWith("$deviceId|") && d.transferId == null && d.error == null) {
+                    d.copy(error = "the computer disconnected")
+                } else {
+                    d
+                }
             }
         }
         _folder.value[deviceId]?.let { _folder.put(deviceId, it.copy(loading = false)) }
@@ -2415,14 +2423,40 @@ class DeviceManager(
             codeRequired = codeRequired,
             verifierFingerprint = ApprovalSigning.fingerprintOf(pinned),
         )
+        // One at a time, and never a swap between administrator prompts —
+        // see ApprovalGate (audit MCN2).
+        var withdrawn: ApprovalPrompt? = null
         synchronized(approvalLock) {
-            val current = _approval.value
-            // One at a time. A second computer waits; the same computer's
-            // newer request replaces its older one.
-            if (current != null && current.isLive && current.deviceId != link.deviceId) {
-                return refuse("another approval is open on the phone")
+            val current = _approval.value?.takeIf { it.isLive }
+            val live = current?.let {
+                ApprovalGate.Live(it.deviceId, it.purpose, it.status == ApprovalPrompt.Status.WAITING)
             }
-            _approval.value = prompt
+            when (ApprovalGate.decide(live, link.deviceId, purpose)) {
+                ApprovalGate.Decision.SHOW -> _approval.value = prompt
+                ApprovalGate.Decision.REFUSE_NEW ->
+                    return refuse("another approval is open on the phone")
+                ApprovalGate.Decision.REFUSE_BOTH -> {
+                    withdrawn = current!!.with(ApprovalPrompt.Status.CANCELLED,
+                        ApprovalGate.CONFLICT_REASON)
+                    _approval.value = withdrawn
+                }
+            }
+        }
+        withdrawn?.let { old ->
+            refuse(ApprovalGate.CONFLICT_REASON)
+            links[old.deviceId]?.takeIf { it.trusted }?.let { oldLink ->
+                scope.launch {
+                    oldLink.connection.send(
+                        Message.approvalResponse(oldLink.connection.nextCounter(), old.requestId,
+                            null, ApprovalGate.CONFLICT_REASON)
+                    )
+                }
+            }
+            emit(DeviceEvent.ApprovalClosed(old.deviceId, old.requestId))
+            emit(DeviceEvent.SecurityAlert(
+                "Two administrator requests at once",
+                "${old.computerName}: ${ApprovalGate.CONFLICT_REASON}"))
+            return
         }
         emit(DeviceEvent.ApprovalRequested(prompt))
         scope.launch {
@@ -3170,9 +3204,10 @@ class DeviceManager(
     }
 
     private fun markConnected(id: String, connected: Boolean) {
-        _connectedIds.value = _connectedIds.value.toMutableSet().apply {
-            if (connected) add(id) else remove(id)
-        }
+        // Called from the link read loops and the main thread alike; a plain
+        // read-then-write could lose one and leave a connected computer
+        // showing as disconnected (or the reverse) until the next change.
+        _connectedIds.update { if (connected) it + id else it - id }
     }
 
     private fun emit(event: DeviceEvent) {

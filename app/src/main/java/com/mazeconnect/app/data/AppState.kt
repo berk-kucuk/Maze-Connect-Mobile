@@ -26,6 +26,7 @@ import com.mazeconnect.app.widget.ControlsWidget
 import com.mazeconnect.app.widget.DashboardWidget
 import com.mazeconnect.app.widget.WidgetSnapshotStore
 import com.mazeconnect.core.pairing.PairedDevice
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -145,14 +146,23 @@ class AppState(application: Application) : AndroidViewModel(application) {
      */
     private fun followSnapshotsForWidget() {
         val store = WidgetSnapshotStore(getApplication())
-        viewModelScope.launch {
+        // These run for as long as the task exists, which is mostly with the
+        // app in the background, on every snapshot the computer sends. A
+        // widget update the launcher or system refuses (it was mid-restart,
+        // the RemoteViews were over its limit) throws, and viewModelScope
+        // has no handler — so it was the whole app that went down, not the
+        // one widget redraw. A missed redraw is fixed by the next snapshot.
+        val widgetGuard = CoroutineExceptionHandler { _, throwable ->
+            android.util.Log.w("MazeAppState", "widget update failed", throwable)
+        }
+        viewModelScope.launch(widgetGuard) {
             manager.systemStatus.collect { map ->
                 if (map.isEmpty()) return@collect
                 for ((deviceId, state) in map) store.save(deviceId, state.status ?: continue)
                 DashboardWidget.refresh(getApplication())
             }
         }
-        viewModelScope.launch {
+        viewModelScope.launch(widgetGuard) {
             // The controls widget needs the killswitch states written down for
             // the same reason: it is drawn by the launcher and cannot ask.
             manager.guard.collect { map ->
@@ -164,7 +174,7 @@ class AppState(application: Application) : AndroidViewModel(application) {
                 ControlsWidget.refresh(getApplication())
             }
         }
-        viewModelScope.launch {
+        viewModelScope.launch(widgetGuard) {
             // Same reasoning again: the Commands widget draws whichever
             // entries the computer last marked pinned, and cannot ask for
             // them itself.

@@ -44,6 +44,7 @@ import androidx.compose.ui.res.painterResource
 import android.os.Build
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mazeconnect.app.data.AppState
+import com.mazeconnect.app.service.Link
 import com.mazeconnect.app.ui.components.MazeLabel
 import com.mazeconnect.app.ui.screens.AiChatScreen
 import com.mazeconnect.app.ui.screens.CommandsScreen
@@ -87,22 +88,80 @@ class MainActivity : ComponentActivity() {
      * dialog all work exactly as before, so there is no reason to ask twice
      * or to explain first.
      */
-    private val notificationPermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private fun isGranted(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        val granted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.POST_NOTIFICATIONS,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    /**
+     * Without ACCESS_LOCAL_NETWORK the phone is invisible on the LAN from
+     * Android 17 on.
+     *
+     * Android 17 blocks local-network traffic for every app that targets
+     * API 37 until the user grants ACCESS_LOCAL_NETWORK — a runtime
+     * permission, so the manifest entry alone does nothing. This app has
+     * targeted 37 from the start, so the day the phone took the Android 17
+     * update the link went dark with no error anywhere: the beacon's sends
+     * and receives were dropped, the listening socket could not be reached
+     * from the computer, and the device list stayed empty while two
+     * computers on the same network still found each other fine.
+     *
+     * Below API 37 the platform grants it implicitly with INTERNET, and the
+     * docs say not to ask for it there.
+     *
+     * The sockets opened while access was blocked are rebound once it is
+     * granted, so the list fills without restarting the app.
+     */
+    private fun hasLocalNetworkPermission(): Boolean =
+        Build.VERSION.SDK_INT < LOCAL_NETWORK_SDK ||
+            isGranted(Manifest.permission.ACCESS_LOCAL_NETWORK)
+
+    /** Whether the last check found local-network access missing. */
+    private var localNetworkBlocked = false
+
+    /**
+     * One launcher for both prompts. Two separate launches in a row lose the
+     * second: the platform shows one permission request at a time and the
+     * other is answered as denied without ever being shown.
+     */
+    private val permissions =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+            if (Build.VERSION.SDK_INT >= LOCAL_NETWORK_SDK &&
+                result[Manifest.permission.ACCESS_LOCAL_NETWORK] == true
+            ) {
+                localNetworkBlocked = false
+                Link.manager(this).rescan()
+            }
+        }
+
+    private fun requestPermissionsIfNeeded() {
+        val missing = buildList {
+            if (!hasLocalNetworkPermission()) {
+                localNetworkBlocked = true
+                add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !isGranted(Manifest.permission.POST_NOTIFICATIONS)
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (missing.isNotEmpty()) permissions.launch(missing.toTypedArray())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Granted from Settings (after the dialog was declined for good)
+        // while the app was in the background: rebind now, not at the next
+        // network change.
+        if (localNetworkBlocked && hasLocalNetworkPermission()) {
+            localNetworkBlocked = false
+            Link.manager(this).rescan()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        requestNotificationPermissionIfNeeded()
+        requestPermissionsIfNeeded()
 
         // Tapping a widget configured for a particular computer should open
         // straight onto that computer's data, not whichever one the
@@ -172,6 +231,9 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_OPEN_DEVICE_ID = "openDeviceId"
         const val EXTRA_OPEN_TAB = "openTab"
+
+        /** Android 17, where ACCESS_LOCAL_NETWORK became a runtime permission. */
+        private const val LOCAL_NETWORK_SDK = 37
     }
 }
 

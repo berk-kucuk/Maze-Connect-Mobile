@@ -38,8 +38,8 @@ android {
         targetSdk = 37
         // Must never go backwards or repeat: Android refuses to install an
         // update whose versionCode is not higher than the installed one.
-        versionCode = 54
-        versionName = "0.17.0"
+        versionCode = 55
+        versionName = "0.17.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // The F-Droid build (`-Pmazeconnect.fdroid=true`, set in fdroiddata's

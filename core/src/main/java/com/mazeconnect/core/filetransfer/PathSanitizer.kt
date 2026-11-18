@@ -33,6 +33,10 @@ object PathSanitizer {
 
         if (name.isEmpty() || name.length > Limits.MAX_FILENAME_CHARS) return null
         if (name.any { it.code < 0x20 || it.code == 0x7F || it.code in 0x80..0x9F }) return null
+        // Direction overrides and invisible marks: "invoice\u202Efdp.exe"
+        // shows as "invoiceexe.pdf", hiding the real extension.
+        if (name.any { it.code in 0x202A..0x202E || it.code in 0x2066..0x2069 ||
+                it.code in 0x200B..0x200F || it.code == 0xFEFF }) return null
         // No directory component may survive: the caller always joins this
         // onto the inbox path itself.
         if (name.contains('/') || name.contains('\\')) return null

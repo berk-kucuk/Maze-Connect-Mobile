@@ -38,7 +38,7 @@ object FindPhoneRinger {
 
     private const val TAG = "FindPhoneRinger"
     private const val CHANNEL_ID = "maze-connect-find"
-    private const val NOTIFICATION_ID = 5
+    private const val NOTIFICATION_ID = 8
     private const val MAX_RING_MS = 2 * 60 * 1000L
 
     private val main = Handler(Looper.getMainLooper())

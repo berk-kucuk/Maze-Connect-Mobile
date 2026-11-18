@@ -225,8 +225,13 @@ class Connection(
     }
 
     fun close(reason: String? = null) {
-        if (closed) return
-        closed = true
+        // The read loop, the heartbeat and a writer can all reach this at
+        // once; only the first may run onClosed, or the manager tears the
+        // same link down twice.
+        synchronized(this) {
+            if (closed) return
+            closed = true
+        }
         readJob?.cancel()
         heartbeatJob?.cancel()
         runCatching { socket.close() }

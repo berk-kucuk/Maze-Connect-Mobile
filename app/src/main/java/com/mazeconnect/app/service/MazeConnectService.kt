@@ -25,6 +25,7 @@ import com.mazeconnect.app.security.ApprovalActivity
 import com.mazeconnect.core.approval.ApprovalPurpose
 import com.mazeconnect.core.DeviceEvent
 import com.mazeconnect.core.DeviceManager
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,6 +56,18 @@ class MazeConnectService : Service() {
     private var eventsJob: Job? = null
     private var liveStatusJob: Job? = null
     private var mediaNotification: MediaNotification? = null
+
+    /**
+     * The notifications, the ringer and the media session all run on
+     * [serviceScope] with nobody looking. Without a handler one unexpected
+     * throw from any of them — a notification the system refuses, a media
+     * session already released — went to the thread's default handler,
+     * which on Android is the process dying in the background. Same
+     * backstop as the link's own scope in [Link].
+     */
+    private val crashGuard = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "uncaught failure in the service scope", throwable)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -193,12 +206,29 @@ class MazeConnectService : Service() {
         // works but leaves the caller silent about it; saying it out loud is
         // what makes a later manifest edit a compile-time concern rather than
         // a runtime surprise.
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-        )
+        //
+        // Guarded, because it can be refused, and an unguarded refusal kills
+        // the process. The case that bit: the system reclaims the process
+        // while the app is in the background, then honours START_STICKY by
+        // restarting the service with a null intent. From Android 12 that
+        // restart carries no exemption from the background-start rule, so
+        // startForeground() throws ForegroundServiceStartNotAllowedException
+        // — "Maze Connect keeps stopping" with nobody touching the phone. A
+        // service that may not be foreground has nothing to do here, so it
+        // stops cleanly and the next app launch brings the link back.
+        val foreground = runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
+        }
+        if (foreground.isFailure) {
+            Log.w(TAG, "not allowed to run in the foreground; stopping", foreground.exceptionOrNull())
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         // The Live Update's Refresh button lands here. Asking costs one small
         // message on an already-open link, and it is the difference between a
         // reading the user waits a minute for and one they can pull now.
@@ -242,7 +272,8 @@ class MazeConnectService : Service() {
     private fun watchOpenOnPhone(manager: DeviceManager) {
         if (eventsJob != null) return
         val scope = serviceScope
-            ?: CoroutineScope(SupervisorJob() + Dispatchers.Main).also { serviceScope = it }
+            ?: CoroutineScope(SupervisorJob() + Dispatchers.Main + crashGuard)
+                .also { serviceScope = it }
         eventsJob = scope.launch {
             manager.events.collect { event ->
                 when (event) {

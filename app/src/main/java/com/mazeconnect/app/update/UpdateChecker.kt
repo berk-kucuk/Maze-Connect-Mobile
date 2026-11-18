@@ -90,7 +90,7 @@ object UpdateChecker {
     private const val KEY_NOTIFIED_CODE = "notifiedVersionCode"
 
     private const val CHANNEL_ID = "maze-connect-updates"
-    private const val NOTIFICATION_ID = 4
+    private const val NOTIFICATION_ID = 9
 
     /** Untrusted body: read no more than this, whatever the server claims. */
     private const val MAX_BODY_BYTES = 8 * 1024
