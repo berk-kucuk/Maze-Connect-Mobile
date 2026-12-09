@@ -255,10 +255,10 @@ object UpdateChecker {
         val notes = bounded(obj, "notes", MAX_NOTES_CHARS)
 
         val explicit = bounded(obj, "url", MAX_URL_CHARS)
-            ?.takeIf { hostOf(it) == hostOf(MANIFEST_URL) }
+            ?.takeIf { isOurDownload(it) }
         val relative = bounded(obj, "file", MAX_URL_CHARS)
             ?.let { runCatching { URL(URL(DOWNLOAD_BASE_URL), it).toString() }.getOrNull() }
-            ?.takeIf { hostOf(it) == hostOf(MANIFEST_URL) }
+            ?.takeIf { isOurDownload(it) }
         val url = explicit ?: relative
 
         val newer = when {
@@ -310,6 +310,17 @@ object UpdateChecker {
     /** Host only, so a reply cannot point the user at another server. Null on
      *  anything unparseable, which then fails the comparison. */
     private fun hostOf(url: String): String? = runCatching { URL(url).host }.getOrNull()
+
+    /** https, on the manifest's own host and default port — the host alone
+     *  would let an "http://" link through, and the browser would fetch the
+     *  APK over cleartext where any network on the way can swap it. */
+    private fun isOurDownload(url: String): Boolean = runCatching {
+        val parsed = URL(url)
+        parsed.protocol.equals("https", ignoreCase = true) &&
+            parsed.host.equals(hostOf(MANIFEST_URL), ignoreCase = true) &&
+            (parsed.port == -1 || parsed.port == 443) &&
+            parsed.userInfo == null
+    }.getOrDefault(false)
 
     /**
      * One notification per version, ever.

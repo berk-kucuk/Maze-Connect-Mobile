@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
 
 /**
@@ -55,6 +56,7 @@ class MazeConnectService : Service() {
     private var serviceScope: CoroutineScope? = null
     private var eventsJob: Job? = null
     private var liveStatusJob: Job? = null
+    private var transfersJob: Job? = null
     private var mediaNotification: MediaNotification? = null
 
     /**
@@ -75,6 +77,7 @@ class MazeConnectService : Service() {
         createOpenOnPhoneChannel()
         createPairingChannel()
         createApprovalChannel()
+        createTransfersChannel()
         acquireWifiLocks()
         watchNetwork()
     }
@@ -131,6 +134,11 @@ class MazeConnectService : Service() {
         serviceScope = null
         eventsJob = null
         liveStatusJob = null
+        transfersJob = null
+        getSystemService(NotificationManager::class.java).apply {
+            cancel(TRANSFER_NOTIFICATION_ID)
+            cancel(OFFER_NOTIFICATION_ID)
+        }
         super.onDestroy()
     }
 
@@ -250,6 +258,7 @@ class MazeConnectService : Service() {
             watchOpenOnPhone(manager)
             watchLiveStatus(manager)
             watchMedia(manager)
+            watchTransfers(manager)
         }
         // START_STICKY: if the system reclaims us under pressure, the link
         // should come back rather than silently staying down.
@@ -503,6 +512,92 @@ class MazeConnectService : Service() {
         manager.createNotificationChannel(channel)
     }
 
+    /**
+     * Files moving, and files waiting for an answer, in the shade — so a
+     * batch sent from the computer while the phone is in a pocket is seen,
+     * and a long send can be followed without keeping the app open.
+     *
+     * One notification for all of it, updated at most twice a second.
+     */
+    @OptIn(kotlinx.coroutines.FlowPreview::class)
+    private fun watchTransfers(manager: DeviceManager) {
+        if (transfersJob != null) return
+        val scope = serviceScope ?: return
+        transfersJob = scope.launch {
+            kotlinx.coroutines.flow.combine(manager.transfers, manager.fileOffers) { t, o -> t to o }
+                .sample(500)
+                .collect { (transfers, offers) -> showTransfers(transfers, offers) }
+        }
+    }
+
+    private fun showTransfers(
+        transfers: List<com.mazeconnect.core.IncomingTransfer>,
+        offers: List<com.mazeconnect.core.PendingFileOffer>,
+    ) {
+        val notifications = getSystemService(NotificationManager::class.java)
+        val active = transfers.filter { !it.done && !it.waiting }
+        val tap = PendingIntent.getActivity(
+            this,
+            6,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (offers.isNotEmpty()) {
+            val from = offers.first().deviceName
+            notifications.notify(
+                OFFER_NOTIFICATION_ID,
+                NotificationCompat.Builder(this, OPEN_CHANNEL_ID)
+                    .setContentTitle(getString(R.string.transfer_offer_title, from))
+                    .setContentText(
+                        resources.getQuantityString(R.plurals.transfer_offer_text, offers.size, offers.size)
+                    )
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setContentIntent(tap)
+                    .setOnlyAlertOnce(true)
+                    .setAutoCancel(true)
+                    .build(),
+            )
+        } else {
+            notifications.cancel(OFFER_NOTIFICATION_ID)
+        }
+        if (active.isEmpty()) {
+            notifications.cancel(TRANSFER_NOTIFICATION_ID)
+            return
+        }
+        val total = active.sumOf { it.total }.coerceAtLeast(1)
+        val done = active.sumOf { it.received }
+        val percent = ((done * 100) / total).toInt().coerceIn(0, 100)
+        val title = if (active.size == 1) active.first().filename
+                    else resources.getQuantityString(R.plurals.transfer_progress_many, active.size, active.size)
+        notifications.notify(
+            TRANSFER_NOTIFICATION_ID,
+            NotificationCompat.Builder(this, TRANSFERS_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(getString(R.string.transfer_progress_text, percent))
+                .setSmallIcon(R.drawable.ic_notification)
+                .setProgress(100, percent, false)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(tap)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .build(),
+        )
+    }
+
+    private fun createTransfersChannel() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            TRANSFERS_CHANNEL_ID,
+            getString(R.string.transfers_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = getString(R.string.transfers_channel_description)
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
     private fun createPairingChannel() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
@@ -563,6 +658,9 @@ class MazeConnectService : Service() {
         private const val APPROVAL_CHANNEL_ID = "maze-connect-approval"
         private const val APPROVAL_NOTIFICATION_ID = 4
         private const val LOCKED_NOTIFICATION_ID = 5
+        private const val TRANSFER_NOTIFICATION_ID = 6
+        private const val OFFER_NOTIFICATION_ID = 7
+        private const val TRANSFERS_CHANNEL_ID = "maze-connect-transfers"
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, MazeConnectService::class.java))

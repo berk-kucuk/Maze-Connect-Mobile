@@ -384,6 +384,32 @@ class Message private constructor(
                 put("size", sizeBytes)
             }
 
+        /**
+         * An offer that is one of a batch, and may go into a folder. Every
+         * extra field is optional on the wire: an older receiver reads it as
+         * a plain offer and asks once per file.
+         */
+        fun fileOffer(
+            counter: Long,
+            transferId: Long,
+            filename: String,
+            sizeBytes: Long,
+            batchId: String?,
+            batchCount: Int,
+            batchBytes: Long,
+            relativeDir: String?,
+        ) = build(MessageType.FILE_OFFER, counter) {
+            put("transferId", transferId)
+            put("filename", filename)
+            put("size", sizeBytes)
+            if (!batchId.isNullOrEmpty()) {
+                put("batch", batchId)
+                put("batchCount", batchCount)
+                put("batchSize", batchBytes)
+            }
+            if (!relativeDir.isNullOrEmpty()) put("path", relativeDir)
+        }
+
         fun fileAccept(counter: Long, transferId: Long) =
             build(MessageType.FILE_ACCEPT, counter) { put("transferId", transferId) }
 
@@ -393,8 +419,12 @@ class Message private constructor(
                 put("reason", reason)
             }
 
-        fun fileComplete(counter: Long, transferId: Long) =
-            build(MessageType.FILE_COMPLETE, counter) { put("transferId", transferId) }
+        fun fileComplete(counter: Long, transferId: Long, sha256: ByteArray? = null) =
+            build(MessageType.FILE_COMPLETE, counter) {
+                put("transferId", transferId)
+                // Lets the far side check what arrived; an older one ignores it.
+                if (sha256 != null) put("sha256", java.util.Base64.getEncoder().encodeToString(sha256))
+            }
 
         fun fileCancel(counter: Long, transferId: Long, reason: String) =
             build(MessageType.FILE_CANCEL, counter) {

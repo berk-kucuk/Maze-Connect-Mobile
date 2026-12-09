@@ -1,0 +1,5 @@
+• Birden fazla dosya ve bütün klasör gönderme; bilgisayar hepsi için tek kez sorar.
+• Gelen dosyalar sıraya girer, "Tümünü kabul et" ve bilgisayar başına "sormadan kabul et".
+• Dosyalar varışta SHA-256 ile doğrulanır; aktarım ilerlemesi bildirimde görünür.
+• Birden fazla bilgisayar aynı anda bağlıyken aktarımlar karışmaz.
+• Bilgisayarda çalan medyanın kapak görseli artık görünüyor.

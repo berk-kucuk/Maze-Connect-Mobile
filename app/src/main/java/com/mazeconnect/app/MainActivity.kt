@@ -259,6 +259,7 @@ private fun MazeConnectApp(
     val guard by state.guard.collectAsState()
     val media by state.media.collectAsState()
     val fileOffer by state.fileOffer.collectAsState()
+    val fileOffers by state.fileOffers.collectAsState()
     val transfers by state.transfers.collectAsState()
 
     // Five fixed destinations; the rest live under More. See MoreScreen for
@@ -408,6 +409,9 @@ private fun MazeConnectApp(
                                     onClearFinished = state::clearFinishedTransfers,
                                     onSendFile = state::sendFile,
                                     onSendText = state::sendText,
+                                    onSendFiles = state::sendFiles,
+                                    onSendFolder = state::sendFolder,
+                                    onCancel = state::cancelTransfer,
                                 )
                             }
                         }
@@ -499,10 +503,21 @@ private fun MazeConnectApp(
     // created before the peer's nonce arrives, and showing an empty readout
     // would invite the user to "confirm" nothing.
     fileOffer?.let { offer ->
+        // The oldest waiting offer, with the rest of its batch: one answer
+        // for a whole batch, and the count of what else is waiting.
+        val batch = if (offer.batchId == null) listOf(offer) else
+            fileOffers.filter { it.deviceId == offer.deviceId && it.batchId == offer.batchId }
         FileOfferDialog(
             offer = offer,
+            batch = batch,
+            othersWaiting = fileOffers.size - batch.size,
             onAccept = { state.respondToFileOffer(true) },
             onDecline = { state.respondToFileOffer(false) },
+            onAcceptAll = { state.respondToAllOffers(true) },
+            onAlwaysAccept = {
+                state.setAutoAcceptFiles(offer.deviceId, true)
+                state.respondToFileOffer(true)
+            },
         )
     }
 
@@ -718,6 +733,7 @@ private fun MorePageContent(
             onReconnect = state::reconnect,
             onPairByAddress = state::requestPairingAtAddress,
             onScan = state::rescan,
+            onAutoAccept = state::setAutoAcceptFiles,
         )
         MorePage.GUARD -> GuardScreen(
             devices = devices,

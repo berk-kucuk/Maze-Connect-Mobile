@@ -72,4 +72,16 @@
     <string name="shortcut_media">Media</string>
     <string name="shortcut_remote">Remote</string>
     <string name="shortcut_files">Files</string>
+    <string name="transfers_channel_name">Files moving</string>
+    <string name="transfers_channel_description">Progress of files sent to or from your computers</string>
+    <string name="transfer_offer_title">Files from %1$s</string>
+    <plurals name="transfer_offer_text">
+        <item quantity="one">%1$d file waiting for your answer</item>
+        <item quantity="other">%1$d files waiting for your answer</item>
+    </plurals>
+    <plurals name="transfer_progress_many">
+        <item quantity="one">%1$d file moving</item>
+        <item quantity="other">%1$d files moving</item>
+    </plurals>
+    <string name="transfer_progress_text">%1$d%%</string>
 </resources>

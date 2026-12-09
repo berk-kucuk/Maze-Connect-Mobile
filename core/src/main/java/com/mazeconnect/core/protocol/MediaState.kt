@@ -65,6 +65,10 @@ data class MediaState(
         val canSeek: Boolean,
         /** 0..100, or null when the player has no volume of its own. */
         val volume: Int?,
+        /** Names the cover; the picture itself comes only the first time. */
+        val artKey: String? = null,
+        /** The cover as JPEG bytes — sent, or kept from an earlier state. */
+        val artwork: ByteArray? = null,
     ) {
         /** Where playback is now, not when the state was sent. */
         fun positionAt(nowMs: Long, receivedAtMs: Long): Long {
@@ -96,6 +100,7 @@ data class MediaState(
         private const val MAX_NOTE_CHARS = 200
         private const val MAX_MS = 24L * 3600 * 1000
         private val ID_PATTERN = Regex("^[A-Za-z0-9_.-]{1,64}$")
+        private val ART_KEY_PATTERN = Regex("^[0-9a-f]{8,64}$")
 
         /** Null only when [json] is not an object at all. */
         fun parse(json: JSONObject?, receivedAtMs: Long): MediaState? {
@@ -143,6 +148,10 @@ data class MediaState(
                 canPrevious = obj.optBoolean("canPrevious", false),
                 canSeek = obj.optBoolean("canSeek", false) && length > 0,
                 volume = (obj.opt("volume") as? Number)?.toInt()?.takeIf { it in 0..100 },
+                artKey = (obj.opt("artKey") as? String)?.takeIf { ART_KEY_PATTERN.matches(it) },
+                // Bounded, strictly decoded, and a JPEG — the pixel size is
+                // checked on Android before anything draws it.
+                artwork = PreviewImage.decode(obj.opt("artwork") as? String),
             )
         }
 

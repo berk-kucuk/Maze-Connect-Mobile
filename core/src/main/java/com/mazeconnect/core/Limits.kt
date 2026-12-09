@@ -14,8 +14,14 @@ object Limits {
     /** Largest single file-transfer data frame. */
     const val MAX_DATA_FRAME = 256 * 1024
 
-    /** Largest accepted incoming file. */
-    const val MAX_FILE_BYTES = 2L * 1024 * 1024 * 1024
+    /** Largest accepted incoming file. Matches the desktop's kMaxFileBytes. */
+    const val MAX_FILE_BYTES = 64L * 1024 * 1024 * 1024
+
+    /** Files offered together and answered once. Matches the desktop. */
+    const val MAX_BATCH_FILES = 1000
+    const val MAX_BATCH_ID_CHARS = 64
+    /** Offers one computer may have waiting or arriving at once. */
+    const val MAX_PENDING_OFFERS_PER_DEVICE = 1000
 
     const val MAX_BEACON_DATAGRAM = 2048
 
@@ -56,6 +62,11 @@ object Limits {
     /** Hard ceiling for an unpaired link, even while a code is on screen. */
     const val PAIRING_STAGE_MAX_MS = 300_000L
     const val PAIRING_ATTEMPTS_PER_MINUTE = 5
+    /** Pairing rounds from all peers together. An abandoned round is
+     *  invisible, so without this a peer rotating keys could search for a
+     *  matching code; 20 a minute leaves about 100 tries in 10^6 over the
+     *  five minutes a code can be on screen. Mirrors the desktop. */
+    const val PAIRING_ATTEMPTS_GLOBAL_PER_MINUTE = 20
 
     // ---- approval (docs/PROTOCOL.md § approval). Mirrors the desktop. ----
 

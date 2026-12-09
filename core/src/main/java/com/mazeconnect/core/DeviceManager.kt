@@ -214,11 +214,21 @@ class Preview(
 data class PendingFileOffer(
     val deviceId: String,
     val deviceName: String,
+    /** This phone's own id for the transfer — unique across computers. */
     val transferId: Long,
     val filename: String,
     val sizeBytes: Long,
     /** A picture's preview, when the computer sent one with the offer. */
     val thumbnail: ByteArray? = null,
+    /** The computer's id, used only on its own link. */
+    val wireId: Long = transferId,
+    /** Files offered together share a batch; null for a lone file. */
+    val batchId: String? = null,
+    /** What the batch's first offer announced: files and bytes in all. */
+    val batchCount: Int = 1,
+    val batchBytes: Long = sizeBytes,
+    /** Folder below the inbox ('/'-separated, validated), or "". */
+    val relativeDir: String = "",
 )
 
 /** A transfer the user accepted, as the UI follows it. */
@@ -241,6 +251,10 @@ data class IncomingTransfer(
     val savedTo: String? = null,
     /** True when this phone is the sender. */
     val outgoing: Boolean = false,
+    /** The computer at the other end, by name. */
+    val deviceName: String = "",
+    /** Offered and not answered yet (sending only). */
+    val waiting: Boolean = false,
 )
 
 /**
@@ -410,8 +424,68 @@ class DeviceManager(
     private val _guard = MutableStateFlow<Map<String, GuardStateSnapshot>>(emptyMap())
     val guard: StateFlow<Map<String, GuardStateSnapshot>> = _guard.asStateFlow()
 
+    /** Every offer waiting for an answer, oldest first — a second file no
+     *  longer has to be refused while the first is on screen. */
+    private val _fileOffers = MutableStateFlow<List<PendingFileOffer>>(emptyList())
+    val fileOffers: StateFlow<List<PendingFileOffer>> = _fileOffers.asStateFlow()
+
+    /** The oldest waiting offer, for callers that show one at a time. */
     private val _fileOffer = MutableStateFlow<PendingFileOffer?>(null)
     val fileOffer: StateFlow<PendingFileOffer?> = _fileOffer.asStateFlow()
+
+    private val offersLock = Any()
+
+    private fun editOffers(edit: (List<PendingFileOffer>) -> List<PendingFileOffer>) {
+        synchronized(offersLock) {
+            val next = edit(_fileOffers.value)
+            _fileOffers.value = next
+            _fileOffer.value = next.firstOrNull()
+        }
+    }
+
+    /** "device|wireId" -> our id, for every incoming transfer waiting or
+     *  running. Two computers both sending their transfer 1 never meet. */
+    private val incomingByWire = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** Our id -> the computer's, to answer on its link. */
+    private val incomingWire = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    /** Our ids for incoming transfers: the lower half of the range, so they
+     *  never meet the ids of files this phone sends (upper half). */
+    private val nextIncomingId = java.util.concurrent.atomic.AtomicLong(1)
+
+    private fun wireKey(deviceId: String, wireId: Long) = "$deviceId|$wireId"
+
+    private fun localIncoming(deviceId: String, wireId: Long): Long? =
+        incomingByWire[wireKey(deviceId, wireId)]
+
+    private fun registerIncoming(deviceId: String, wireId: Long): Long {
+        var id = nextIncomingId.getAndIncrement()
+        if (id >= 0x8000_0000L) {
+            nextIncomingId.set(2)
+            id = 1
+        }
+        incomingByWire[wireKey(deviceId, wireId)] = id
+        incomingWire[id] = wireId
+        incomingOwner[id] = deviceId
+        return id
+    }
+
+    private fun forgetIncoming(localId: Long) {
+        val device = incomingOwner.remove(localId)
+        val wire = incomingWire.remove(localId)
+        if (device != null && wire != null) incomingByWire.remove(wireKey(device, wire))
+        fetchedTransfers.remove(localId)
+    }
+
+    /** Batches the user accepted: the rest of the batch is taken within what
+     *  its first offer announced, for ten minutes. */
+    private class AcceptedBatch(
+        val count: Int,
+        val bytes: Long,
+        var seenCount: Int,
+        var seenBytes: Long,
+        val expiresAt: Long,
+    )
+    private val acceptedBatches = java.util.concurrent.ConcurrentHashMap<String, AcceptedBatch>()
 
     private val _transfers = MutableStateFlow<List<IncomingTransfer>>(emptyList())
     val transfers: StateFlow<List<IncomingTransfer>> = _transfers.asStateFlow()
@@ -451,7 +525,13 @@ class DeviceManager(
         val uri: android.net.Uri,
         val filename: String,
         val sizeBytes: Long,
+        @Volatile var accepted: Boolean = false,
     )
+
+    /** Computers a file is streaming to right now: one at a time each, in
+     *  the order the user chose, so a batch does not open every file at
+     *  once on either side. */
+    private val streamingTo = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /**
      * The inbox. The app's own external files directory: no runtime
@@ -597,6 +677,7 @@ class DeviceManager(
     // Touched from the IO read loop as well as the main thread.
     private val links = java.util.concurrent.ConcurrentHashMap<String, Link>()
     private val pairingAttempts = mutableMapOf<String, MutableList<Long>>()
+    private val pairingAttemptsGlobal = mutableListOf<Long>()
     private var serverSocket: SSLServerSocket? = null
     private var listenPort = 0
 
@@ -1229,28 +1310,23 @@ class DeviceManager(
 
             MessageType.FILE_CANCEL, MessageType.FILE_REJECT -> {
                 val id = message.integer("transferId", 0xFFFFFFFFL) ?: return
-                // Could be either direction: a file we were receiving, or one
-                // we offered and the computer declined — but only ever this
-                // computer's own transfer.
-                val ours = outgoing[id]?.deviceId == link.deviceId
-                val theirs = incomingOwner[id] == link.deviceId
-                val offered = _fileOffer.value?.let {
-                    it.transferId == id && it.deviceId == link.deviceId
-                } == true
-                if (!ours && !theirs && !offered) return
-                if (ours) outgoing.remove(id)
-                if (theirs) {
-                    receiver.abort(id)
-                    incomingOwner.remove(id)
-                    fetchedTransfers.remove(id)
+                val reason = message.string("reason", 256) ?: "cancelled by the sender"
+                // Either direction, but only ever this computer's own
+                // transfer: ours by our id, theirs by the id on their link.
+                if (outgoing[id]?.deviceId == link.deviceId) {
+                    outgoing.remove(id)
+                    updateTransfer(id) { it.copy(done = true, waiting = false, error = reason) }
+                    startNextOutgoing(link.deviceId)
                 }
-                updateTransfer(id) {
-                    it.copy(
-                        done = true,
-                        error = message.string("reason", 256) ?: "cancelled by the sender",
-                    )
+                // Only a cancel names an incoming transfer; a reject answers
+                // an offer of ours.
+                if (message.type == MessageType.FILE_CANCEL) {
+                    val local = localIncoming(link.deviceId, id) ?: return
+                    receiver.abort(local)
+                    forgetIncoming(local)
+                    editOffers { list -> list.filterNot { it.transferId == local } }
+                    updateTransfer(local) { it.copy(done = true, error = reason) }
                 }
-                if (offered) _fileOffer.value = null
             }
 
             else -> {
@@ -1378,6 +1454,13 @@ class DeviceManager(
     private fun handlePairRequest(link: Link, message: Message) {
         if (link.trusted) {
             link.connection.close("pair request on an already-paired link")
+            return
+        }
+        // One round per link: a second PairRequest would hand the peer a
+        // fresh nonce of ours to test its committed one against, without the
+        // cost of a new connection.
+        if (link.theirCommitment != null) {
+            link.connection.close("pair request repeated")
             return
         }
         if (!allowPairingAttempt(link)) {
@@ -1535,14 +1618,17 @@ class DeviceManager(
         }
         // Data for a transfer the user never accepted. Refusing is the safe
         // answer: bytes arriving is not consent to write them.
-        if (!receiver.has(transferId) || incomingOwner[transferId] != link.deviceId) {
+        // The frame carries the computer's id; ours is looked up on its link.
+        val local = localIncoming(link.deviceId, transferId)
+        if (local == null || !receiver.has(local)) {
             link.connection.close("data for an unaccepted transfer")
             return
         }
 
-        val error = receiver.appendChunk(transferId, chunk)
+        val error = receiver.appendChunk(local, chunk)
         if (error != null) {
-            updateTransfer(transferId) { it.copy(done = true, error = error) }
+            forgetIncoming(local)
+            updateTransfer(local) { it.copy(done = true, error = error) }
             scope.launch {
                 link.connection.send(
                     Message.fileCancel(link.connection.nextCounter(), transferId, error)
@@ -1550,8 +1636,8 @@ class DeviceManager(
             }
             return
         }
-        receiver.progressOf(transferId)?.let { (received, total) ->
-            updateTransfer(transferId) { it.copy(received = received, total = total) }
+        receiver.progressOf(local)?.let { (received, total) ->
+            updateTransfer(local) { it.copy(received = received, total = total) }
         }
     }
 
@@ -1751,35 +1837,83 @@ class DeviceManager(
     private fun handleFileOffer(link: Link, message: Message) {
         if (!allowed(link, Capability.FILE_TRANSFER)) return
 
-        val transferId = message.integer("transferId", 0xFFFFFFFFL) ?: return
+        val wireId = message.integer("transferId", 0xFFFFFFFFL) ?: return
         val filename = message.string("filename", Limits.MAX_FILENAME_CHARS) ?: return
         val size = message.integer("size", Limits.MAX_FILE_BYTES) ?: return
-
-        val refusal = receiver.validateOffer(transferId, filename, size)
-        if (refusal != null) {
+        val reject = { reason: String ->
             scope.launch {
                 link.connection.send(
-                    Message.fileReject(link.connection.nextCounter(), transferId, refusal)
+                    Message.fileReject(link.connection.nextCounter(), wireId, reason)
                 )
             }
+            Unit
+        }
+
+        // An id already waiting or running from this computer is not taken
+        // over: that would swap the name and size under a prompt on screen.
+        if (localIncoming(link.deviceId, wireId) != null) {
+            reject("transfer id already in use")
             return
         }
+        if (_fileOffers.value.count { it.deviceId == link.deviceId } >=
+            Limits.MAX_PENDING_OFFERS_PER_DEVICE
+        ) {
+            reject("too many files waiting from this computer")
+            return
+        }
+
+        // Optional fields: an older computer offers one file at a time and
+        // sends none of them.
+        var batchId = message.string("batch", Limits.MAX_BATCH_ID_CHARS)
+        var batchCount = (message.integer("batchCount", Limits.MAX_BATCH_FILES.toLong()) ?: 1L).toInt()
+        var batchBytes = message.integer("batchSize", Limits.MAX_FILE_BYTES * Limits.MAX_BATCH_FILES) ?: size
+        if (batchId.isNullOrEmpty() || batchCount < 1) {
+            batchId = null
+            batchCount = 1
+            batchBytes = size
+        }
+        val relativeDir = com.mazeconnect.core.filetransfer.FileTransferReceiver
+            .sanitizeRelativeDir(message.string("path", 1024))
+        if (relativeDir == null) {
+            reject("unsafe folder")
+            return
+        }
+
+        val refusal = receiver.validateOffer(Long.MAX_VALUE, filename, size, relativeDir)
+        if (refusal != null) {
+            reject(refusal)
+            return
+        }
+        val local = registerIncoming(link.deviceId, wireId)
+        val offer = PendingFileOffer(
+            deviceId = link.deviceId,
+            deviceName = link.deviceName,
+            transferId = local,
+            filename = filename,
+            sizeBytes = size,
+            thumbnail = validatedPreview(message.unvalidatedString("thumbnail")),
+            wireId = wireId,
+            batchId = batchId,
+            batchCount = batchCount,
+            batchBytes = batchBytes,
+            relativeDir = relativeDir,
+        )
+
         // A file this phone asked for from the shared folder: the computer
         // named this exact id, on this link, before offering it. Accepted
         // without a prompt — the tap on the file was the answer. Any other
         // offer, including one reusing a promised id from another computer,
-        // falls through to the prompt below.
-        val fetch = expectedFetches[transferId]
-        if (fetch != null && fetch.first == link.deviceId && expectedFetches.remove(transferId, fetch)) {
-            fetchedTransfers[transferId] = fetch
-            acceptOffer(
-                link,
-                PendingFileOffer(link.deviceId, link.deviceName, transferId, filename, size),
-            )
+        // falls through below.
+        val fetch = expectedFetches[wireId]
+        if (fetch != null && fetch.first == link.deviceId && expectedFetches.remove(wireId, fetch)) {
+            fetchedTransfers[local] = fetch
+            // The folder row follows the transfer by this phone's own id now.
+            _downloads.put(downloadKey(fetch.first, fetch.second), FolderDownload(fetch.second, local))
+            acceptOffer(link, offer)
             // Refused before it began (no room, an unsafe name): say so on
             // the row that was tapped, not only in the log.
-            if (!receiver.has(transferId)) {
-                fetchedTransfers.remove(transferId)
+            if (!receiver.has(local)) {
+                fetchedTransfers.remove(local)
                 _downloads.put(
                     downloadKey(fetch.first, fetch.second),
                     FolderDownload(fetch.second, error = "this phone could not start the download"),
@@ -1788,85 +1922,134 @@ class DeviceManager(
             return
         }
 
-        // One prompt at a time. A second offer arriving while the first is on
-        // screen is refused rather than silently replacing it — otherwise a
-        // sender could swap what the user is about to accept.
-        if (_fileOffer.value != null) {
-            scope.launch {
-                link.connection.send(
-                    Message.fileReject(
-                        link.connection.nextCounter(), transferId,
-                        "another file is already waiting for an answer",
-                    )
-                )
+        // Taken without a prompt only when the user said so: for this
+        // computer always, or for this batch within what it announced.
+        var autoAccept = store.forId(link.deviceId)?.autoAcceptFiles == true
+        if (!autoAccept && batchId != null) {
+            val batch = acceptedBatches[wireKey(link.deviceId, 0) + batchId]
+            if (batch != null) {
+                synchronized(batch) {
+                    if (System.currentTimeMillis() < batch.expiresAt &&
+                        batch.seenCount + 1 <= batch.count &&
+                        batch.seenBytes + size <= batch.bytes
+                    ) {
+                        batch.seenCount += 1
+                        batch.seenBytes += size
+                        autoAccept = true
+                    }
+                }
             }
+        }
+        if (autoAccept) {
+            acceptOffer(link, offer)
             return
         }
 
-        // Never auto-accepted. An incoming file always waits for the user,
-        // exactly as on the desktop — now with a look at it first, when it is
-        // a picture and the computer sent a preview.
-        _fileOffer.value = PendingFileOffer(
-            deviceId = link.deviceId,
-            deviceName = link.deviceName,
-            transferId = transferId,
-            filename = filename,
-            sizeBytes = size,
-            thumbnail = validatedPreview(message.unvalidatedString("thumbnail")),
-        )
+        // Otherwise it waits for the user, beside every other offer that is
+        // waiting — exactly as on the desktop.
+        editOffers { it + offer }
     }
 
-    /** Answer the prompt. Refusing tells the sender, so it does not hang. */
+    /** Answer the oldest waiting offer, and the rest of its batch with it. */
     fun respondToFileOffer(accept: Boolean) {
-        val offer = _fileOffer.value ?: return
-        _fileOffer.value = null
-        val link = links[offer.deviceId] ?: return
+        val offer = _fileOffers.value.firstOrNull() ?: return
+        respondToOffer(offer.transferId, accept)
+    }
 
-        if (!accept) {
-            scope.launch {
-                link.connection.send(
-                    Message.fileReject(link.connection.nextCounter(), offer.transferId, "declined")
-                )
-            }
+    /**
+     * Answer one waiting offer — and, when it belongs to a batch, every
+     * waiting file of that batch. Refusing tells the sender, so it does not
+     * hang.
+     */
+    fun respondToOffer(transferId: Long, accept: Boolean) {
+        val offer = _fileOffers.value.firstOrNull { it.transferId == transferId } ?: return
+        val group = if (offer.batchId == null) listOf(offer) else
+            _fileOffers.value.filter { it.deviceId == offer.deviceId && it.batchId == offer.batchId }
+        val ids = group.map { it.transferId }.toSet()
+        editOffers { list -> list.filterNot { it.transferId in ids } }
+        val link = links[offer.deviceId]
+        if (link == null) {
+            ids.forEach { forgetIncoming(it) }
             return
         }
+        if (accept && offer.batchId != null) {
+            // The smallest announcement wins: a sender cannot raise what the
+            // user agreed to by announcing more on a later file.
+            acceptedBatches[wireKey(offer.deviceId, 0) + offer.batchId] = AcceptedBatch(
+                count = group.minOf { it.batchCount },
+                bytes = group.minOf { it.batchBytes },
+                seenCount = group.size,
+                seenBytes = group.sumOf { it.sizeBytes },
+                expiresAt = System.currentTimeMillis() + 10 * 60 * 1000L,
+            )
+        }
+        for (each in group) {
+            if (accept) {
+                acceptOffer(link, each)
+            } else {
+                forgetIncoming(each.transferId)
+                scope.launch {
+                    link.connection.send(
+                        Message.fileReject(link.connection.nextCounter(), each.wireId, "declined")
+                    )
+                }
+            }
+        }
+    }
 
-        acceptOffer(link, offer)
+    /** Accept or decline everything waiting, from every computer. */
+    fun respondToAllOffers(accept: Boolean) {
+        while (true) {
+            val next = _fileOffers.value.firstOrNull() ?: return
+            respondToOffer(next.transferId, accept)
+        }
+    }
+
+    /** Take files from this computer without asking, or ask again. */
+    fun setAutoAcceptFiles(deviceId: String, enabled: Boolean) {
+        if (store.setAutoAcceptFiles(deviceId, enabled)) {
+            _pairedDevices.value = store.all()
+        }
     }
 
     private fun acceptOffer(link: Link, offer: PendingFileOffer) {
-        val error = receiver.begin(offer.transferId, offer.filename, offer.sizeBytes)
+        val error = receiver.begin(offer.transferId, offer.filename, offer.sizeBytes, offer.relativeDir)
         if (error != null) {
+            forgetIncoming(offer.transferId)
             scope.launch {
                 link.connection.send(
-                    Message.fileReject(link.connection.nextCounter(), offer.transferId, error)
+                    Message.fileReject(link.connection.nextCounter(), offer.wireId, error)
                 )
             }
             return
         }
 
-        incomingOwner[offer.transferId] = offer.deviceId
         _transfers.value = withoutFinished(offer.transferId) + IncomingTransfer(
             transferId = offer.transferId,
-            filename = offer.filename,
+            filename = if (offer.relativeDir.isEmpty()) offer.filename
+                       else offer.relativeDir + "/" + offer.filename,
             received = 0,
             total = offer.sizeBytes,
+            deviceName = offer.deviceName,
         )
         scope.launch {
             link.connection.send(
-                Message.fileAccept(link.connection.nextCounter(), offer.transferId)
+                Message.fileAccept(link.connection.nextCounter(), offer.wireId)
             )
         }
     }
 
     private fun handleFileComplete(link: Link, message: Message) {
         if (!allowed(link, Capability.FILE_TRANSFER)) return
-        val transferId = message.integer("transferId", 0xFFFFFFFFL) ?: return
-        if (!receiver.has(transferId) || incomingOwner[transferId] != link.deviceId) return
-        incomingOwner.remove(transferId)
+        val wireId = message.integer("transferId", 0xFFFFFFFFL) ?: return
+        val transferId = localIncoming(link.deviceId, wireId) ?: return
+        if (!receiver.has(transferId)) return
+        // Optional: a sender that hashed what it sent. Present means checked.
+        val sha = message.binary("sha256", 32)
+        val fetch = fetchedTransfers[transferId]
+        forgetIncoming(transferId)
 
-        val fetch = fetchedTransfers.remove(transferId)
-        receiver.finish(transferId).fold(
+        receiver.finish(transferId, sha).fold(
             onSuccess = { file ->
                 if (fetch != null) {
                     publishFetched(link.deviceId, transferId, file)
@@ -1957,29 +2140,148 @@ class DeviceManager(
      * sanitises it on arrival — a peer-supplied filename is untrusted there
      * exactly as one is here.
      */
-    fun sendFile(targetDeviceId: String, uri: android.net.Uri): Boolean {
-        val link = links[targetDeviceId] ?: return false
-        if (!allowed(link, Capability.FILE_TRANSFER)) return false
+    fun sendFile(targetDeviceId: String, uri: android.net.Uri): Boolean =
+        sendFiles(targetDeviceId, listOf(uri)) > 0
 
-        val (name, size) = describe(uri) ?: return false
-        if (size <= 0 || size > Limits.MAX_FILE_BYTES) return false
-
-        val transferId = nextTransferId.getAndIncrement()
-        outgoing[transferId] = OutgoingFile(targetDeviceId, uri, name, size)
-
-        _transfers.value = withoutFinished(transferId) + IncomingTransfer(
-            transferId = transferId,
-            filename = name,
-            received = 0,
-            total = size,
-            outgoing = true,
-        )
-        scope.launch {
-            link.connection.send(
-                Message.fileOffer(link.connection.nextCounter(), transferId, name, size)
-            )
+    /**
+     * Offer several files as one batch: the computer asks once for all of
+     * them. Returns how many were offered.
+     */
+    fun sendFiles(targetDeviceId: String, uris: List<android.net.Uri>): Int {
+        val items = uris.mapNotNull { uri ->
+            val (name, size) = describe(uri) ?: return@mapNotNull null
+            if (size < 0 || size > Limits.MAX_FILE_BYTES) null else OutgoingItem(uri, name, size, "")
         }
-        return true
+        return offerBatch(targetDeviceId, items.take(Limits.MAX_BATCH_FILES))
+    }
+
+    /**
+     * Offer a whole folder the user picked (a document tree), keeping its
+     * layout: the computer saves it as a folder of the same name.
+     */
+    fun sendFolder(targetDeviceId: String, treeUri: android.net.Uri): Int {
+        val items = walkTree(treeUri)
+        return offerBatch(targetDeviceId, items)
+    }
+
+    private class OutgoingItem(
+        val uri: android.net.Uri,
+        val name: String,
+        val size: Long,
+        val relativeDir: String,
+    )
+
+    /** Every file under a picked tree, with the folder it sits in. Hidden
+     *  files are left behind, like on the desktop. */
+    private fun walkTree(treeUri: android.net.Uri): List<OutgoingItem> {
+        val resolver = appContext.contentResolver
+        val out = mutableListOf<OutgoingItem>()
+        val rootDoc = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+        val rootName = resolver.query(
+            android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDoc),
+            arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null, null, null,
+        )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            ?.let { com.mazeconnect.core.filetransfer.PathSanitizer.sanitizeFilename(it) }
+            ?: "Folder"
+        val queue = ArrayDeque<Pair<String, String>>().apply { add(rootDoc to rootName) }
+        while (queue.isNotEmpty() && out.size < Limits.MAX_BATCH_FILES) {
+            val (docId, dir) = queue.removeFirst()
+            if (dir.count { it == '/' } >= com.mazeconnect.core.filetransfer.FileTransferReceiver.MAX_FOLDER_DEPTH - 1) continue
+            val children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            resolver.query(
+                children,
+                arrayOf(
+                    android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    android.provider.DocumentsContract.Document.COLUMN_SIZE,
+                ),
+                null, null, null,
+            )?.use { c ->
+                while (c.moveToNext() && out.size < Limits.MAX_BATCH_FILES) {
+                    val id = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: continue
+                    if (name.startsWith('.')) continue
+                    val safe = com.mazeconnect.core.filetransfer.PathSanitizer.sanitizeFilename(name) ?: continue
+                    if (c.getString(2) == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                        queue.add(id to "$dir/$safe")
+                    } else {
+                        val size = if (c.isNull(3)) -1L else c.getLong(3)
+                        if (size < 0 || size > Limits.MAX_FILE_BYTES) continue
+                        out += OutgoingItem(
+                            android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, id),
+                            name, size, dir,
+                        )
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun offerBatch(targetDeviceId: String, items: List<OutgoingItem>): Int {
+        val link = links[targetDeviceId] ?: return 0
+        if (!allowed(link, Capability.FILE_TRANSFER) || items.isEmpty()) return 0
+
+        val batchId = if (items.size > 1 || items.first().relativeDir.isNotEmpty()) {
+            ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+                .joinToString("") { "%02x".format(it) }
+        } else null
+        val total = items.sumOf { it.size }
+        val offers = items.map { item ->
+            val transferId = nextTransferId.getAndIncrement()
+            outgoing[transferId] = OutgoingFile(targetDeviceId, item.uri, item.name, item.size)
+            _transfers.value = withoutFinished(transferId) + IncomingTransfer(
+                transferId = transferId,
+                filename = if (item.relativeDir.isEmpty()) item.name else "${item.relativeDir}/${item.name}",
+                received = 0,
+                total = item.size,
+                outgoing = true,
+                deviceName = link.deviceName,
+                waiting = true,
+            )
+            transferId to item
+        }
+        scope.launch {
+            for ((transferId, item) in offers) {
+                link.connection.send(
+                    Message.fileOffer(
+                        link.connection.nextCounter(), transferId, item.name, item.size,
+                        batchId, items.size, total, item.relativeDir,
+                    )
+                )
+            }
+        }
+        return offers.size
+    }
+
+    /** Stop a transfer from this side, either direction. */
+    fun cancelTransfer(transferId: Long) {
+        outgoing.remove(transferId)?.let { file ->
+            links[file.deviceId]?.let { link ->
+                scope.launch {
+                    link.connection.send(
+                        Message.fileCancel(link.connection.nextCounter(), transferId, "cancelled by the sender")
+                    )
+                }
+            }
+            updateTransfer(transferId) { it.copy(done = true, waiting = false, error = "cancelled") }
+            return
+        }
+        val device = incomingOwner[transferId] ?: return
+        val wire = incomingWire[transferId] ?: return
+        receiver.abort(transferId)
+        forgetIncoming(transferId)
+        editOffers { list -> list.filterNot { it.transferId == transferId } }
+        links[device]?.let { link ->
+            scope.launch {
+                link.connection.send(
+                    Message.fileCancel(link.connection.nextCounter(), wire, "cancelled by the receiver")
+                )
+            }
+        }
+        updateTransfer(transferId) { it.copy(done = true, error = "cancelled") }
     }
 
     /** Name and size from the content provider, or null if it will not say. */
@@ -2000,44 +2302,84 @@ class DeviceManager(
         if (!allowed(link, Capability.FILE_TRANSFER)) return
         val transferId = message.integer("transferId", 0xFFFFFFFFL) ?: return
 
-        // Only a file *we* offered, to the device we offered it to. An accept
-        // for anything else is a peer trying to make us read a file it named.
+        // Only a file *we* offered, to the device we offered it to, and only
+        // once. An accept for anything else is a peer trying to make us read
+        // a file it named.
         val file = outgoing[transferId] ?: return
-        if (file.deviceId != link.deviceId) return
-        outgoing.remove(transferId)
+        if (file.deviceId != link.deviceId || file.accepted) return
+        file.accepted = true
+        updateTransfer(transferId) { it.copy(waiting = false) }
+        startNextOutgoing(link.deviceId)
+    }
 
+    /** Stream accepted files to [deviceId] one after another, lowest id
+     *  (the order the user picked them) first. */
+    private fun startNextOutgoing(deviceId: String) {
+        if (!streamingTo.add(deviceId)) return
         scope.launch(Dispatchers.IO) {
-            val ok = runCatching {
-                appContext.contentResolver.openInputStream(file.uri)?.use { stream ->
-                    val buffer = ByteArray(SEND_CHUNK_BYTES)
-                    var sent = 0L
-                    while (true) {
-                        val read = stream.read(buffer)
-                        if (read <= 0) break
-                        if (!link.connection.sendData(transferId, buffer.copyOf(read))) {
-                            return@use false
-                        }
-                        sent += read
+            try {
+                while (true) {
+                    val link = links[deviceId] ?: break
+                    val next = outgoing.entries
+                        .filter { it.value.deviceId == deviceId && it.value.accepted }
+                        .minByOrNull { it.key } ?: break
+                    val transferId = next.key
+                    val file = next.value
+                    streamOne(link, transferId, file)
+                }
+            } finally {
+                streamingTo.remove(deviceId)
+            }
+            // An accept that landed while the loop was finishing.
+            if (outgoing.values.any { it.deviceId == deviceId && it.accepted } && links[deviceId] != null) {
+                startNextOutgoing(deviceId)
+            }
+        }
+    }
+
+    private suspend fun streamOne(link: Link, transferId: Long, file: OutgoingFile) {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var sent = 0L
+        var lastUpdate = 0L
+        val ok = runCatching {
+            appContext.contentResolver.openInputStream(file.uri)?.use { stream ->
+                val buffer = ByteArray(SEND_CHUNK_BYTES)
+                while (true) {
+                    // Cancelled from either side while streaming.
+                    if (outgoing[transferId] !== file) return@use false
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    if (sent + read > file.sizeBytes) return@use false
+                    if (!link.connection.sendData(transferId, buffer.copyOf(read))) {
+                        return@use false
+                    }
+                    digest.update(buffer, 0, read)
+                    sent += read
+                    val now = System.currentTimeMillis()
+                    if (now - lastUpdate > 200) {
+                        lastUpdate = now
                         updateTransfer(transferId) { it.copy(received = sent) }
                     }
-                    true
-                } ?: false
-            }.getOrDefault(false)
-
-            if (ok) {
-                link.connection.send(
-                    Message.fileComplete(link.connection.nextCounter(), transferId)
-                )
-                updateTransfer(transferId) { it.copy(done = true, received = it.total) }
-            } else {
-                link.connection.send(
-                    Message.fileCancel(
-                        link.connection.nextCounter(), transferId, "could not read the file"
-                    )
-                )
-                updateTransfer(transferId) {
-                    it.copy(done = true, error = "could not read the file")
                 }
+                sent == file.sizeBytes
+            } ?: false
+        }.getOrDefault(false)
+
+        val stillOurs = outgoing.remove(transferId, file)
+        if (!stillOurs) return // cancelled: the cancel already said so
+        if (ok) {
+            link.connection.send(
+                Message.fileComplete(link.connection.nextCounter(), transferId, digest.digest())
+            )
+            updateTransfer(transferId) { it.copy(done = true, received = it.total) }
+        } else {
+            link.connection.send(
+                Message.fileCancel(
+                    link.connection.nextCounter(), transferId, "could not read the file"
+                )
+            )
+            updateTransfer(transferId) {
+                it.copy(done = true, error = "could not read the file")
             }
         }
     }
@@ -2198,17 +2540,19 @@ class DeviceManager(
         // here also held one of the receiver's few concurrent slots.
         for ((id, owner) in incomingOwner.entries.toList()) {
             if (owner != deviceId) continue
-            incomingOwner.remove(id)
-            fetchedTransfers.remove(id)
+            forgetIncoming(id)
             receiver.abort(id)
             updateTransfer(id) { it.copy(done = true, error = "the computer disconnected") }
         }
         for ((id, file) in outgoing.entries.toList()) {
             if (file.deviceId != deviceId) continue
             outgoing.remove(id)
-            updateTransfer(id) { it.copy(done = true, error = "the computer disconnected") }
+            updateTransfer(id) {
+                it.copy(done = true, waiting = false, error = "the computer disconnected")
+            }
         }
-        if (_fileOffer.value?.deviceId == deviceId) _fileOffer.value = null
+        editOffers { list -> list.filterNot { it.deviceId == deviceId } }
+        acceptedBatches.keys.removeIf { it.startsWith(wireKey(deviceId, 0)) }
     }
 
     // ---- This phone, as the computer sees it ------------------------------
@@ -2970,11 +3314,38 @@ class DeviceManager(
         // Only while something here asked. Being paired does not by itself
         // entitle a computer to put a now-playing card on the lock screen.
         if (mediaInterest[link.deviceId].isNullOrEmpty()) return
-        val state = MediaState.parse(
+        val parsed = MediaState.parse(
             message.unvalidatedObject("media"),
             System.currentTimeMillis(),
         ) ?: return
+        // A cover arrives once; later states name it by key and get the
+        // picture back from here.
+        val state = parsed.copy(players = parsed.players.map { player ->
+            val key = player.artKey ?: return@map player.copy(artwork = null)
+            val cacheKey = "${link.deviceId}|$key"
+            val sent = player.artwork?.let { validatedArtwork(it) }
+            synchronized(mediaArt) {
+                if (sent != null) {
+                    mediaArt.remove(cacheKey)
+                    mediaArt[cacheKey] = sent
+                    while (mediaArt.size > MAX_MEDIA_ART) mediaArt.remove(mediaArt.keys.first())
+                }
+                player.copy(artwork = sent ?: mediaArt[cacheKey])
+            }
+        })
         _media.put(link.deviceId, state)
+    }
+
+    /** Covers by "device|key", oldest first. */
+    private val mediaArt = LinkedHashMap<String, ByteArray>()
+
+    private fun validatedArtwork(bytes: ByteArray): ByteArray? {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+            bounds.outWidth > MAX_ART_EDGE || bounds.outHeight > MAX_ART_EDGE
+        ) return null
+        return bytes
     }
 
     // ---- maze-guard ------------------------------------------------------
@@ -3179,11 +3550,28 @@ class DeviceManager(
     private fun allowPairingAttempt(link: Link): Boolean {
         val key = link.connection.peerPublicKey?.let { Fingerprint.hexOf(it) } ?: return false
         val now = System.currentTimeMillis()
-        val attempts = pairingAttempts.getOrPut(key) { mutableListOf() }
-        attempts.removeAll { now - it > 60_000 }
-        if (attempts.size >= Limits.PAIRING_ATTEMPTS_PER_MINUTE) return false
-        attempts.add(now)
-        return true
+        synchronized(pairingAttempts) {
+            // Global first. A pairing round that is never revealed shows
+            // nothing to anyone, so a man-in-the-middle can open one, read our
+            // nonce, see that the code would not match the other screen, and
+            // walk away — then try again with a fresh key, which a per-key
+            // limit never sees. Bounding the rounds from everyone together
+            // keeps that search at a handful of tries out of 10^6.
+            pairingAttemptsGlobal.removeAll { now - it > 60_000 }
+            if (pairingAttemptsGlobal.size >= Limits.PAIRING_ATTEMPTS_GLOBAL_PER_MINUTE) return false
+            // Spent entries go, so keys that come and go cannot grow the map.
+            val iterator = pairingAttempts.values.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                entry.removeAll { now - it > 60_000 }
+                if (entry.isEmpty()) iterator.remove()
+            }
+            val attempts = pairingAttempts.getOrPut(key) { mutableListOf() }
+            if (attempts.size >= Limits.PAIRING_ATTEMPTS_PER_MINUTE) return false
+            attempts.add(now)
+            pairingAttemptsGlobal.add(now)
+            return true
+        }
     }
 
     // ---- Helpers ---------------------------------------------------------
@@ -3257,6 +3645,8 @@ class DeviceManager(
         /** Comfortably under the data-frame cap once the 4-byte transfer id
          *  is added. Matches the desktop's kSendChunkSize. */
         private const val SEND_CHUNK_BYTES = 128 * 1024
+        private const val MAX_MEDIA_ART = 16
+        private const val MAX_ART_EDGE = 1024
 
         /** maze-guard's own device set, mirrored so a name outside it is
          *  never rendered as something pressable. */

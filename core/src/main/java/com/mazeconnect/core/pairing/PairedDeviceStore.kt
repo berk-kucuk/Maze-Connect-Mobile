@@ -24,6 +24,9 @@ data class PairedDevice(
     // sitting at the same address it always is.
     val lastAddress: String? = null,
     val lastPort: Int? = null,
+    /** Files from this computer are taken without asking. Off unless the
+     *  user switched it on for this one device. */
+    val autoAcceptFiles: Boolean = false,
 ) {
     val isValid: Boolean
         get() = deviceId.isNotEmpty() && Sas.isPlausiblePublicKey(publicKey)
@@ -121,6 +124,7 @@ class PairedDeviceStore(context: Context) {
                     enabledCapabilities = Capability.fromNames(capNames) + added,
                     lastAddress = obj.optString("lastAddress").takeIf { it.isNotEmpty() },
                     lastPort = obj.optInt("lastPort", -1).takeIf { it in 1..65535 },
+                    autoAcceptFiles = obj.optBoolean("autoAcceptFiles", false),
                 )
                 // A record we cannot fully validate is dropped rather than
                 // loaded half-trusted: a truncated key must never become a pin.
@@ -153,6 +157,7 @@ class PairedDeviceStore(context: Context) {
                         put("lastAddress", device.lastAddress)
                         put("lastPort", device.lastPort)
                     }
+                    if (device.autoAcceptFiles) put("autoAcceptFiles", true)
                 }
             )
         }
@@ -221,6 +226,15 @@ class PairedDeviceStore(context: Context) {
      * unpaired meanwhile) is silently ignored rather than treated as an
      * error worth surfacing.
      */
+    @Synchronized
+    fun setAutoAcceptFiles(deviceId: String, enabled: Boolean): Boolean {
+        val index = devices.indexOfFirst { it.deviceId == deviceId }
+        if (index < 0) return false
+        if (devices[index].autoAcceptFiles == enabled) return true
+        devices[index] = devices[index].copy(autoAcceptFiles = enabled)
+        return save()
+    }
+
     @Synchronized
     fun updateLastAddress(deviceId: String, address: String, port: Int): Boolean {
         val index = devices.indexOfFirst { it.deviceId == deviceId }

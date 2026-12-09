@@ -54,15 +54,26 @@ fun TransfersScreen(
     onSendFile: (android.net.Uri) -> Unit,
     modifier: Modifier = Modifier,
     onSendText: (String) -> Unit = {},
+    /** Several picked files, sent as one batch. */
+    onSendFiles: (List<android.net.Uri>) -> Unit = { uris -> uris.forEach(onSendFile) },
+    /** A picked folder, sent with its layout. */
+    onSendFolder: ((android.net.Uri) -> Unit)? = null,
+    onCancel: (Long) -> Unit = {},
 ) {
     val colors = LocalMazeColors.current
     val context = LocalContext.current
 
     // The system picker, so this app never needs storage permission and the
     // user grants access to exactly the file they chose.
+    // Several at once: the computer is asked once for all of them.
     val picker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> uri?.let(onSendFile) }
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> if (uris.isNotEmpty()) onSendFiles(uris) }
+
+    // A whole folder: read access to that tree only, for this send.
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri -> if (uri != null) onSendFolder?.invoke(uri) }
 
     // "Save as": the system's own save dialog, so a received file can go to
     // Downloads, an SD card or a cloud folder without this app holding any
@@ -111,6 +122,10 @@ fun TransfersScreen(
                 onSendText(text)
             }, primary = false)
             Spacer(Modifier.width(8.dp))
+            if (onSendFolder != null) {
+                MazeButton("Folder", { runCatching { folderPicker.launch(null) } }, primary = false)
+                Spacer(Modifier.width(8.dp))
+            }
             MazeButton("Send", { picker.launch(arrayOf("*/*")) })
         }
 
@@ -126,10 +141,12 @@ fun TransfersScreen(
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "Send a file to the computer with the button above — or " +
-                            "anything from another app's Share menu. Clipboard puts what " +
-                            "you copied on the computer's clipboard. Files sent from the " +
-                            "computer always ask before anything is written here.",
+                        text = "Send files or a whole folder to the computer with the " +
+                            "buttons above — or anything from another app's Share menu; " +
+                            "the computer asks once for all of them. Clipboard puts what " +
+                            "you copied on the computer's clipboard. Files sent from a " +
+                            "computer ask before anything is written here, unless you " +
+                            "turned that off for that computer.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.dim,
                         textAlign = TextAlign.Center,
@@ -166,6 +183,9 @@ fun TransfersScreen(
                                     transfer.done && transfer.savedTo != null ->
                                         "In ${transfer.savedTo} · ${humanSize(transfer.total)}"
                                     transfer.done -> "Saved · ${humanSize(transfer.total)}"
+                                    transfer.waiting ->
+                                        "Waiting for ${transfer.deviceName.ifEmpty { "the computer" }} " +
+                                            "to accept · ${humanSize(transfer.total)}"
                                     else -> {
                                         val verb = if (transfer.outgoing) "Sending" else "Receiving"
                                         "$verb · ${humanSize(transfer.received)} of " +
@@ -185,6 +205,8 @@ fun TransfersScreen(
                             }, primary = false)
                             Spacer(Modifier.width(8.dp))
                             MazeButton("Open", { openFile(context, transfer.path!!) })
+                        } else if (!transfer.done) {
+                            MazeButton("Cancel", { onCancel(transfer.transferId) }, primary = false)
                         }
                     }
 

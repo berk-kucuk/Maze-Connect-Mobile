@@ -1,5 +1,8 @@
 package com.mazeconnect.app.ui.screens
 
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -207,6 +210,27 @@ private fun NowPlaying(
     onCommand: (playerId: String, action: MediaAction, value: Long) -> Unit,
 ) {
     val colors = LocalMazeColors.current
+
+    // The cover the computer's player shows, when it has one.
+    val cover = androidx.compose.runtime.remember(player.artwork) {
+        player.artwork?.let { bytes ->
+            runCatching {
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    if (cover != null) {
+        androidx.compose.foundation.Image(
+            bitmap = cover,
+            contentDescription = "Cover of ${player.title.ifEmpty { player.name }}",
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp)),
+        )
+        Spacer(Modifier.height(18.dp))
+    }
 
     MazeLabel(
         text = "${player.name} · " + when (player.status) {

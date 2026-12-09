@@ -76,7 +76,21 @@ open class ShareReceiverActivity : ComponentActivity() {
     protected open val readsOnFocus: Boolean = false
 
     /** What to offer. The share sheet's intent, here; see subclasses. */
-    internal open fun readShared(): Shared? = extractShare(intent)
+    internal open fun readShared(): Shared? = extractShare(intent, ::isOwnProvider)
+
+    /**
+     * Whether [uri] is served by one of this app's own providers. Those are
+     * read with this app's own access, not a grant from the sender — so any
+     * app could otherwise have Maze Connect send its received files (the
+     * FileProvider's inbox) to the computer for it.
+     */
+    private fun isOwnProvider(uri: Uri): Boolean {
+        val authority = uri.authority ?: return true
+        @Suppress("DEPRECATION")
+        val owner = runCatching { packageManager.resolveContentProvider(authority, 0) }
+            .getOrNull()?.packageName
+        return owner == packageName
+    }
 
     /** Said when there is nothing to send, instead of closing silently. */
     protected open val nothingToSend: String? = null
@@ -193,12 +207,9 @@ open class ShareReceiverActivity : ComponentActivity() {
         val targetId = manager.connectedIds.value.first {
             manager.allows(it, Capability.FILE_TRANSFER)
         }
-        var sent = 0
-        var failed = 0
-        for (uri in uris) {
-            if (manager.sendFile(targetId, uri)) sent++ else failed++
-        }
-        return Stage.Done(sent, failed)
+        // One batch: the computer asks once for everything shared.
+        val sent = manager.sendFiles(targetId, uris)
+        return Stage.Done(sent, uris.size - sent)
     }
 
     companion object {
@@ -212,9 +223,10 @@ open class ShareReceiverActivity : ComponentActivity() {
          * can start it with any URI — and it reads with this app's own file
          * access, so a file:// URI naming one of Maze Connect's private files
          * would be read with permissions the sending app never had. A real
-         * share always arrives as content://, granted by the app that owns it.
+         * share always arrives as content://, granted by the app that owns it —
+         * and never from one of this app's own providers, for the same reason.
          */
-        private fun extractShare(intent: Intent): Shared? {
+        private fun extractShare(intent: Intent, isOwnProvider: (Uri) -> Boolean): Shared? {
             val uris = when (intent.action) {
                 Intent.ACTION_SEND -> {
                     @Suppress("DEPRECATION")
@@ -226,7 +238,7 @@ open class ShareReceiverActivity : ComponentActivity() {
                     intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
                 }
                 else -> emptyList()
-            }.filter { it.scheme.equals("content", ignoreCase = true) }
+            }.filter { it.scheme.equals("content", ignoreCase = true) && !isOwnProvider(it) }
             if (uris.isNotEmpty()) return Shared.Files(uris)
 
             if (intent.action != Intent.ACTION_SEND) return null

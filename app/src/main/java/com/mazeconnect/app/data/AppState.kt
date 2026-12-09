@@ -48,6 +48,8 @@ data class DeviceRow(
     /** Wire names of the capabilities enabled for this device, for the
      *  toggles and for deciding what may be asked of it. */
     val capabilities: Set<String> = emptySet(),
+    /** Files from this computer arrive without asking. */
+    val autoAcceptFiles: Boolean = false,
 )
 
 /**
@@ -285,10 +287,56 @@ class AppState(application: Application) : AndroidViewModel(application) {
     // ---- Receiving files -------------------------------------------------
 
     val fileOffer: StateFlow<PendingFileOffer?> = manager.fileOffer
+    /** Every waiting offer; a batch shows as one entry in the dialog. */
+    val fileOffers: StateFlow<List<PendingFileOffer>> = manager.fileOffers
     val transfers: StateFlow<List<IncomingTransfer>> = manager.transfers
     val inboxPath: String get() = manager.inboxPath
 
     fun respondToFileOffer(accept: Boolean) = manager.respondToFileOffer(accept)
+    fun respondToAllOffers(accept: Boolean) = manager.respondToAllOffers(accept)
+    fun cancelTransfer(transferId: Long) = manager.cancelTransfer(transferId)
+    fun setAutoAcceptFiles(deviceId: String, enabled: Boolean) =
+        manager.setAutoAcceptFiles(deviceId, enabled)
+
+    /** Where "Send" goes: the computer on screen when it is linked, else the
+     *  first linked one. With two computers, the one the user is looking at
+     *  is the one they mean. */
+    private fun sendTarget() =
+        devices.value.firstOrNull {
+            it.paired && it.connected && it.deviceId == selectedDeviceId.value
+        } ?: devices.value.firstOrNull { it.paired && it.connected }
+
+    /** Several picked files, offered as one batch. */
+    fun sendFiles(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        val target = sendTarget()
+        if (target == null) {
+            _status.value = "No paired computer is reachable right now."
+            return
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val sent = manager.sendFiles(target.deviceId, uris)
+            _status.value = when {
+                sent == 0 -> "Could not send those files."
+                sent < uris.size -> "Offered $sent of ${uris.size} files to ${target.name}."
+                else -> "Offered $sent files to ${target.name} — waiting for an answer."
+            }
+        }
+    }
+
+    /** A whole folder the user picked, keeping its layout. */
+    fun sendFolder(treeUri: android.net.Uri) {
+        val target = sendTarget()
+        if (target == null) {
+            _status.value = "No paired computer is reachable right now."
+            return
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val sent = manager.sendFolder(target.deviceId, treeUri)
+            _status.value = if (sent == 0) "That folder has nothing to send."
+                            else "Offered $sent files to ${target.name} — waiting for an answer."
+        }
+    }
 
     /**
      * Offer a file to the first reachable paired computer.
@@ -297,7 +345,7 @@ class AppState(application: Application) : AndroidViewModel(application) {
      * declining costs this phone nothing.
      */
     fun sendFile(uri: android.net.Uri) {
-        val target = devices.value.firstOrNull { it.paired && it.connected }
+        val target = sendTarget()
         if (target == null) {
             _status.value = "No paired computer is reachable right now."
             return
@@ -694,6 +742,7 @@ class AppState(application: Application) : AndroidViewModel(application) {
         fingerprint = fingerprint,
         address = "",
         capabilities = enabledCapabilities.map { it.wire }.toSet(),
+        autoAcceptFiles = autoAcceptFiles,
     )
 
     private fun DiscoveredDevice.toRow() = DeviceRow(

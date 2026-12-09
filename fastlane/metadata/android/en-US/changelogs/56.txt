@@ -1,0 +1,5 @@
+• Send several files or a whole folder; the computer asks once for all of them.
+• Incoming files queue up, with "Accept all" and per-computer "accept without asking".
+• Files are checked with SHA-256 on arrival; transfer progress shows in a notification.
+• Transfers no longer mix up when several computers are connected at once.
+• Cover art of the media playing on the computer now shows.

@@ -135,6 +135,21 @@ class MediaNotification(
         post(key, player, playing, nameOf(deviceId) ?: "your computer")
     }
 
+    /** The cover as a bitmap, decoded once per picture. */
+    private var coverBytes: ByteArray? = null
+    private var coverBitmap: android.graphics.Bitmap? = null
+
+    private fun coverOf(player: MediaState.Player): android.graphics.Bitmap? {
+        val bytes = player.artwork ?: return null
+        if (bytes !== coverBytes) {
+            coverBytes = bytes
+            coverBitmap = runCatching {
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull()
+        }
+        return coverBitmap
+    }
+
     private fun updateSession(state: MediaState, player: MediaState.Player) {
         session.setMetadata(
             MediaMetadata.Builder()
@@ -142,6 +157,7 @@ class MediaNotification(
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, player.artist)
                 .putString(MediaMetadata.METADATA_KEY_ALBUM, player.album)
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, player.lengthMs)
+                .apply { coverOf(player)?.let { putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) } }
                 .build()
         )
 
@@ -197,6 +213,7 @@ class MediaNotification(
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setCategory(Notification.CATEGORY_TRANSPORT)
+            .apply { coverOf(player)?.let { setLargeIcon(it) } }
 
         val compact = ArrayList<Int>()
         fun add(icon: Int, title: String, action: String, code: Int, enabled: Boolean) {

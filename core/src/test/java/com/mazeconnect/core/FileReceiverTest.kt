@@ -175,14 +175,57 @@ class FileReceiverTest {
     }
 
     @Test
-    fun concurrentTransfersAreCapped() {
-        for (i in 1..FileTransferReceiver.MAX_CONCURRENT) {
+    fun openFilesAreCappedButABatchCanBeAccepted() {
+        // A whole batch is registered at once — far more than may be open.
+        val many = FileTransferReceiver.MAX_OPEN + 4
+        for (i in 1..many) {
             assertNull(receiver.begin(i.toLong(), "f$i.bin", 10))
         }
+        // Files open with their first data, and only so many at once.
+        for (i in 1..FileTransferReceiver.MAX_OPEN) {
+            assertNull(receiver.appendChunk(i.toLong(), ByteArray(1)))
+        }
         assertNotNull(
-            "a peer opened more transfers than the cap allows",
-            receiver.validateOffer(99, "one-too-many.bin", 10),
+            "a peer opened more files than the cap allows",
+            receiver.appendChunk((FileTransferReceiver.MAX_OPEN + 1).toLong(), ByteArray(1)),
         )
+    }
+
+    @Test
+    fun aDamagedFileIsNotSaved() {
+        val body = "the real bytes".toByteArray()
+        assertNull(receiver.begin(1, "check.txt", body.size.toLong()))
+        assertNull(receiver.appendChunk(1, body))
+        val wrong = java.security.MessageDigest.getInstance("SHA-256").digest("other".toByteArray())
+        assertTrue(receiver.finish(1, wrong).isFailure)
+        assertFalse(File(File(root, "inbox"), "check.txt").exists())
+
+        assertNull(receiver.begin(2, "check.txt", body.size.toLong()))
+        assertNull(receiver.appendChunk(2, body))
+        val right = java.security.MessageDigest.getInstance("SHA-256").digest(body)
+        assertTrue(receiver.finish(2, right).isSuccess)
+    }
+
+    @Test
+    fun aFolderStaysInsideTheInbox() {
+        assertNull(receiver.begin(1, "a.txt", 1, "Photos/2026"))
+        assertNull(receiver.appendChunk(1, "x".toByteArray()))
+        val file = receiver.finish(1).getOrThrow()
+        assertEquals(
+            File(File(File(root, "inbox"), "Photos"), "2026").canonicalPath,
+            file.canonicalFile.parentFile!!.canonicalPath,
+        )
+        for (bad in listOf("../out", "a/../../out", "/etc", "a//b", "a\\b")) {
+            assertNull("accepted folder $bad", FileTransferReceiver.sanitizeRelativeDir(bad))
+        }
+        assertNotNull(receiver.validateOffer(9, "b.txt", 1, "../escape"))
+    }
+
+    @Test
+    fun anEmptyFileArrives() {
+        assertNull(receiver.begin(1, "empty.txt", 0))
+        val file = receiver.finish(1).getOrThrow()
+        assertEquals(0L, file.length())
     }
 
     private fun assertArrayEqualsBytes(expected: ByteArray, actual: ByteArray) {

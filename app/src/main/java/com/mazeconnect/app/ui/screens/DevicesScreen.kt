@@ -50,6 +50,7 @@ fun DevicesScreen(
     onPairByAddress: (String) -> Unit,
     onScan: () -> Unit,
     modifier: Modifier = Modifier,
+    onAutoAccept: (String, Boolean) -> Unit = { _, _ -> },
 ) {
     val colors = LocalMazeColors.current
 
@@ -101,7 +102,7 @@ fun DevicesScreen(
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
                 items(devices, key = { it.deviceId }) { device ->
-                    DeviceListItem(device, displayFingerprint, onPair, onUnpair, onReconnect)
+                    DeviceListItem(device, displayFingerprint, onPair, onUnpair, onReconnect, onAutoAccept)
                 }
                 item {
                     Spacer(Modifier.height(20.dp))
@@ -120,6 +121,7 @@ private fun DeviceListItem(
     onPair: (String) -> Unit,
     onUnpair: (String) -> Unit,
     onReconnect: (String) -> Unit,
+    onAutoAccept: (String, Boolean) -> Unit,
 ) {
     val colors = LocalMazeColors.current
 
@@ -163,6 +165,17 @@ private fun DeviceListItem(
             style = MaterialTheme.typography.labelSmall,
             color = colors.dim,
         )
+
+        // Off unless switched on for this one computer: meant for one's own.
+        if (device.paired) {
+            Spacer(Modifier.height(10.dp))
+            MazeButton(
+                if (device.autoAcceptFiles) "Files arrive without asking · Ask again"
+                else "Accept files from it without asking",
+                { onAutoAccept(device.deviceId, !device.autoAcceptFiles) },
+                primary = false,
+            )
+        }
 
         Spacer(Modifier.height(16.dp))
         Box(Modifier.fillMaxWidth().height(1.dp).background(colors.hairline))
